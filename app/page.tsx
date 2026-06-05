@@ -1,7 +1,7 @@
 'use client'
 
-import { useEffect, useState } from 'react'
-import { supabase } from '@/lib/supabase'
+import { useEffect, useState, useCallback } from 'react'
+import { createClient } from '@/lib/supabase'
 import Link from 'next/link'
 import styles from './page.module.css'
 
@@ -17,14 +17,16 @@ const CATEGORIES = [
 
 type Post = {
   id: string
+  user_id: string
   nickname: string
   category: string
   description: string
-  plz: string
+  plz_list: string[]
   contact_type: 'discord' | 'insta' | 'whatsapp'
   contact_value: string
   created_at: string
   expires_at: string
+  interest_count: number
 }
 
 export default function Home() {
@@ -32,111 +34,126 @@ export default function Home() {
   const [loading, setLoading] = useState(true)
   const [filter, setFilter] = useState('all')
   const [plzFilter, setPlzFilter] = useState('')
+  const [user, setUser] = useState<{ id: string } | null>(null)
+  const [interestedIds, setInterestedIds] = useState<Set<string>>(new Set())
+  const supabase = createClient()
 
-  useEffect(() => {
-    fetchPosts()
-
-    // realtime subscription
-    const channel = supabase
-      .channel('posts')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'posts' }, () => {
-        fetchPosts()
-      })
-      .subscribe()
-
-    return () => { supabase.removeChannel(channel) }
-  }, [])
-
-  async function fetchPosts() {
+  const fetchPosts = useCallback(async () => {
     const now = new Date().toISOString()
     const { data } = await supabase
       .from('posts')
-      .select('*')
+      .select('*, interest_count:interests(count)')
       .gt('expires_at', now)
       .order('created_at', { ascending: false })
 
-    setPosts(data || [])
+    // flatten count
+    const mapped = (data || []).map((p: Record<string, unknown>) => ({
+      ...p,
+      interest_count: Array.isArray(p.interest_count) ? (p.interest_count[0] as { count: number })?.count ?? 0 : 0,
+    }))
+    setPosts(mapped as Post[])
     setLoading(false)
+  }, [supabase])
+
+  useEffect(() => {
+    supabase.auth.getUser().then(({ data }) => setUser(data.user ? { id: data.user.id } : null))
+    fetchPosts()
+
+    const channel = supabase
+      .channel('posts-feed')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'posts' }, fetchPosts)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'interests' }, fetchPosts)
+      .subscribe()
+
+    return () => { supabase.removeChannel(channel) }
+  }, [fetchPosts, supabase])
+
+  useEffect(() => {
+    if (!user) return
+    supabase
+      .from('interests')
+      .select('post_id')
+      .eq('user_id', user.id)
+      .then(({ data }) => {
+        setInterestedIds(new Set((data || []).map((r: { post_id: string }) => r.post_id)))
+      })
+  }, [user, supabase])
+
+  async function toggleInterest(postId: string) {
+    if (!user) return
+    const already = interestedIds.has(postId)
+    if (already) {
+      await supabase.from('interests').delete().eq('post_id', postId).eq('user_id', user.id)
+      setInterestedIds(prev => { const s = new Set(prev); s.delete(postId); return s })
+    } else {
+      await supabase.from('interests').insert({ post_id: postId, user_id: user.id })
+      setInterestedIds(prev => new Set([...prev, postId]))
+    }
+    fetchPosts()
   }
 
   const filtered = posts.filter(p => {
     if (filter !== 'all' && p.category !== filter) return false
-    if (plzFilter && !p.plz.startsWith(plzFilter)) return false
+    if (plzFilter && !p.plz_list.some(plz => plz.startsWith(plzFilter))) return false
     return true
   })
 
-  function timeAgo(dateStr: string) {
-    const diff = Date.now() - new Date(dateStr).getTime()
-    const mins = Math.floor(diff / 60000)
-    if (mins < 1) return 'gerade eben'
-    if (mins < 60) return `vor ${mins} min`
-    const hrs = Math.floor(mins / 60)
-    if (hrs < 24) return `vor ${hrs}h`
-    return `vor ${Math.floor(hrs / 24)}d`
+  function timeAgo(d: string) {
+    const m = Math.floor((Date.now() - new Date(d).getTime()) / 60000)
+    if (m < 1) return 'gerade'
+    if (m < 60) return `${m}m`
+    const h = Math.floor(m / 60)
+    if (h < 24) return `${h}h`
+    return `${Math.floor(h / 24)}d`
   }
 
-  function timeLeft(expiresAt: string) {
-    const diff = new Date(expiresAt).getTime() - Date.now()
+  function timeLeft(e: string) {
+    const diff = new Date(e).getTime() - Date.now()
     if (diff <= 0) return 'abgelaufen'
-    const hrs = Math.floor(diff / 3600000)
-    const mins = Math.floor((diff % 3600000) / 60000)
-    if (hrs > 0) return `noch ${hrs}h ${mins}m`
-    return `noch ${mins}m`
+    const h = Math.floor(diff / 3600000)
+    const m = Math.floor((diff % 3600000) / 60000)
+    if (h > 0) return `${h}h ${m}m`
+    return `${m}m`
   }
 
-  const contactIcon = (type: string) => {
-    if (type === 'discord') return '🎮'
-    if (type === 'insta') return '📸'
-    if (type === 'whatsapp') return '💬'
-    return '📱'
-  }
+  const contactIcon = (t: string) => ({ discord: '🎮', insta: '📸', whatsapp: '💬' }[t] || '📱')
 
   return (
     <main className={styles.main}>
-      {/* header */}
       <header className={styles.header}>
         <div className={styles.logo}>
           <span className={styles.logoText}>solo</span>
           <span className={styles.logoSub}>bin heute allein</span>
         </div>
-        <Link href="/post" className={styles.postBtn}>
-          + ich bin solo
-        </Link>
+        <div className={styles.headerActions}>
+          {user ? (
+            <Link href="/dashboard" className={styles.dashBtn}>dashboard</Link>
+          ) : (
+            <Link href="/auth" className={styles.dashBtn}>einloggen</Link>
+          )}
+          <Link href={user ? '/post' : '/auth'} className={styles.postBtn}>+ ich bin solo</Link>
+        </div>
       </header>
 
-      {/* filter bar */}
       <div className={styles.filters}>
         <div className={styles.categoryFilters}>
           {CATEGORIES.map(c => (
-            <button
-              key={c.id}
-              className={`${styles.catBtn} ${filter === c.id ? styles.catActive : ''}`}
-              onClick={() => setFilter(c.id)}
-            >
+            <button key={c.id} className={`${styles.catBtn} ${filter === c.id ? styles.catActive : ''}`} onClick={() => setFilter(c.id)}>
               <span>{c.emoji}</span> {c.label}
             </button>
           ))}
         </div>
-        <input
-          className={styles.plzInput}
-          placeholder="PLZ filtern..."
-          value={plzFilter}
-          onChange={e => setPlzFilter(e.target.value)}
-          maxLength={5}
-        />
+        <input className={styles.plzInput} placeholder="PLZ filtern..." value={plzFilter} onChange={e => setPlzFilter(e.target.value.replace(/\D/g, '').slice(0, 5))} maxLength={5} />
       </div>
 
-      {/* posts */}
       <div className={styles.feed}>
         {loading ? (
-          <div className={styles.empty}>
-            <span className={styles.pulse}>laden...</span>
-          </div>
+          <div className={styles.empty}><span className={styles.pulse}>laden...</span></div>
         ) : filtered.length === 0 ? (
           <div className={styles.empty}>
             <p className={styles.emptyTitle}>niemand da 👀</p>
             <p className={styles.emptyText}>sei der erste der heute solo ist</p>
-            <Link href="/post" className={styles.emptyBtn}>post erstellen</Link>
+            <Link href={user ? '/post' : '/auth'} className={styles.emptyBtn}>post erstellen</Link>
           </div>
         ) : (
           filtered.map(post => (
@@ -144,27 +161,41 @@ export default function Home() {
               <div className={styles.cardTop}>
                 <div className={styles.cardLeft}>
                   <span className={styles.nickname}>{post.nickname}</span>
-                  <span className={styles.catTag}>
-                    {CATEGORIES.find(c => c.id === post.category)?.emoji} {post.category}
-                  </span>
+                  <span className={styles.catTag}>{CATEGORIES.find(c => c.id === post.category)?.emoji} {post.category}</span>
                 </div>
                 <div className={styles.cardRight}>
-                  <span className={styles.plz}>{post.plz}</span>
+                  <div className={styles.plzTags}>
+                    {post.plz_list.slice(0, 3).map(plz => (
+                      <span key={plz} className={styles.plzTag}>{plz}</span>
+                    ))}
+                    {post.plz_list.length > 3 && <span className={styles.plzMore}>+{post.plz_list.length - 3}</span>}
+                  </div>
                   <span className={styles.time}>{timeAgo(post.created_at)}</span>
                 </div>
               </div>
 
-              {post.description && (
-                <p className={styles.description}>{post.description}</p>
-              )}
+              {post.description && <p className={styles.description}>{post.description}</p>}
 
               <div className={styles.cardBottom}>
-                <span className={styles.expires}>{timeLeft(post.expires_at)}</span>
-                <div className={styles.contact}>
-                  <span className={styles.contactIcon}>{contactIcon(post.contact_type)}</span>
-                  <span className={styles.contactType}>{post.contact_type}</span>
-                  <span className={styles.contactValue}>{post.contact_value}</span>
+                <div className={styles.cardBottomLeft}>
+                  <span className={styles.expires}>{timeLeft(post.expires_at)}</span>
+                  <div className={styles.contact}>
+                    <span>{contactIcon(post.contact_type)}</span>
+                    <span className={styles.contactType}>{post.contact_type}</span>
+                    <span className={styles.contactValue}>{post.contact_value}</span>
+                  </div>
                 </div>
+                {user && user.id !== post.user_id && (
+                  <button
+                    className={`${styles.interestBtn} ${interestedIds.has(post.id) ? styles.interestActive : ''}`}
+                    onClick={() => toggleInterest(post.id)}
+                  >
+                    {interestedIds.has(post.id) ? '★' : '☆'} {post.interest_count}
+                  </button>
+                )}
+                {(!user || user.id === post.user_id) && post.interest_count > 0 && (
+                  <span className={styles.interestCount}>★ {post.interest_count}</span>
+                )}
               </div>
             </div>
           ))
